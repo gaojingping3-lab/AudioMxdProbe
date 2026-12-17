@@ -10,6 +10,7 @@ TWEAK_NAME = AudioMxdProbe
 AudioMxdProbe_FILES = Tweak.x
 AudioMxdProbe_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-function
 AudioMxdProbe_FRAMEWORKS = Foundation CoreFoundation
+AudioMxdProbe_EXTRA_FRAMEWORKS = CydiaSubstrate
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
