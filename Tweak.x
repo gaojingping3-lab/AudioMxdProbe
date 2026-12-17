@@ -1,119 +1,237 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <dlfcn.h>
 #import <os/log.h>
 #import <string.h>
 #import <unistd.h>
-#import <notify.h>
+#import <stdatomic.h>
 #import <mach-o/dyld.h>
 
-static BOOL canWritePath(const char *path) {
-    return (path && access(path, W_OK) == 0);
+typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+typedef OSStatus (*AURender_t)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
+typedef OSStatus (*ACFill_t)(AudioConverterRef, AudioConverterComplexInputDataProc, void *, UInt32 *, AudioBufferList *, AudioStreamPacketDescription *);
+typedef OSStatus (*AUSetProp_t)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
+
+static AURender_t orig_AudioUnitRender = NULL;
+static ACFill_t orig_AudioConverterFillComplexBuffer = NULL;
+static AUSetProp_t orig_AudioUnitSetProperty = NULL;
+
+static _Atomic uint64_t gRenderTotal = 0;
+static _Atomic uint64_t gRenderBus0 = 0;
+static _Atomic uint64_t gRenderBus1 = 0;
+static _Atomic uint64_t gRenderBusOther = 0;
+static _Atomic uint32_t gRenderLastFrames = 0;
+static _Atomic uint32_t gRenderLastCh = 0;
+static _Atomic uint32_t gRenderLastBytes = 0;
+
+static _Atomic uint64_t gConvTotal = 0;
+static _Atomic uint32_t gConvLastPackets = 0;
+static _Atomic uint32_t gConvLastBytes = 0;
+
+static _Atomic uint64_t gSetPropTotal = 0;
+static _Atomic uint64_t gSetFmtInCount = 0;
+static _Atomic uint64_t gSetFmtOutCount = 0;
+static _Atomic uint64_t gSetInputCbCount = 0;
+static _Atomic uint64_t gSetRenderCbCount = 0;
+static _Atomic uint32_t gInSR = 0;
+static _Atomic uint32_t gInCh = 0;
+static _Atomic uint32_t gInBits = 0;
+static _Atomic uint32_t gInFmt = 0;
+static _Atomic uint32_t gOutSR = 0;
+static _Atomic uint32_t gOutCh = 0;
+
+static dispatch_source_t gFlushTimer = nil;
+
+static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
+                                     AudioUnitRenderActionFlags *ioActionFlags,
+                                     const AudioTimeStamp *inTimeStamp,
+                                     UInt32 inOutputBusNumber,
+                                     UInt32 inNumberFrames,
+                                     AudioBufferList *ioData) {
+    OSStatus st = orig_AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
+    atomic_fetch_add_explicit(&gRenderTotal, 1, memory_order_relaxed);
+    if (inOutputBusNumber == 0) {
+        atomic_fetch_add_explicit(&gRenderBus0, 1, memory_order_relaxed);
+    } else if (inOutputBusNumber == 1) {
+        atomic_fetch_add_explicit(&gRenderBus1, 1, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&gRenderBusOther, 1, memory_order_relaxed);
+    }
+    atomic_store_explicit(&gRenderLastFrames, inNumberFrames, memory_order_relaxed);
+    if (ioData && ioData->mNumberBuffers > 0) {
+        atomic_store_explicit(&gRenderLastCh, ioData->mBuffers[0].mNumberChannels, memory_order_relaxed);
+        atomic_store_explicit(&gRenderLastBytes, ioData->mBuffers[0].mDataByteSize, memory_order_relaxed);
+    }
+    return st;
 }
 
-static NSString *probeAccess(const char *path) {
-    if (!path) return @"null";
-    BOOL r = (access(path, R_OK) == 0);
-    BOOL w = (access(path, W_OK) == 0);
-    return [NSString stringWithFormat:@"R=%d W=%d", r ? 1 : 0, w ? 1 : 0];
+static OSStatus hook_AudioConverterFillComplexBuffer(AudioConverterRef inAudioConverter,
+                                                     AudioConverterComplexInputDataProc inInputDataProc,
+                                                     void *inInputDataProcUserData,
+                                                     UInt32 *ioOutputDataPacketSize,
+                                                     AudioBufferList *outOutputData,
+                                                     AudioStreamPacketDescription *outPacketDescription) {
+    OSStatus st = orig_AudioConverterFillComplexBuffer(inAudioConverter, inInputDataProc, inInputDataProcUserData, ioOutputDataPacketSize, outOutputData, outPacketDescription);
+    atomic_fetch_add_explicit(&gConvTotal, 1, memory_order_relaxed);
+    if (ioOutputDataPacketSize) {
+        atomic_store_explicit(&gConvLastPackets, *ioOutputDataPacketSize, memory_order_relaxed);
+    }
+    if (outOutputData && outOutputData->mNumberBuffers > 0) {
+        atomic_store_explicit(&gConvLastBytes, outOutputData->mBuffers[0].mDataByteSize, memory_order_relaxed);
+    }
+    return st;
 }
 
-static BOOL isImageLoaded(const char *substr) {
+static OSStatus hook_AudioUnitSetProperty(AudioUnit inUnit,
+                                          AudioUnitPropertyID inID,
+                                          AudioUnitScope inScope,
+                                          AudioUnitElement inElement,
+                                          const void *inData,
+                                          UInt32 inDataSize) {
+    atomic_fetch_add_explicit(&gSetPropTotal, 1, memory_order_relaxed);
+    if (inID == kAudioUnitProperty_StreamFormat && inData && inDataSize >= sizeof(AudioStreamBasicDescription)) {
+        const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)inData;
+        if (inElement == 1) {
+            atomic_fetch_add_explicit(&gSetFmtInCount, 1, memory_order_relaxed);
+            atomic_store_explicit(&gInSR, (uint32_t)asbd->mSampleRate, memory_order_relaxed);
+            atomic_store_explicit(&gInCh, asbd->mChannelsPerFrame, memory_order_relaxed);
+            atomic_store_explicit(&gInBits, asbd->mBitsPerChannel, memory_order_relaxed);
+            atomic_store_explicit(&gInFmt, asbd->mFormatID, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&gSetFmtOutCount, 1, memory_order_relaxed);
+            atomic_store_explicit(&gOutSR, (uint32_t)asbd->mSampleRate, memory_order_relaxed);
+            atomic_store_explicit(&gOutCh, asbd->mChannelsPerFrame, memory_order_relaxed);
+        }
+    } else if (inID == kAudioOutputUnitProperty_SetInputCallback) {
+        atomic_fetch_add_explicit(&gSetInputCbCount, 1, memory_order_relaxed);
+    } else if (inID == kAudioUnitProperty_SetRenderCallback) {
+        atomic_fetch_add_explicit(&gSetRenderCbCount, 1, memory_order_relaxed);
+    }
+    return orig_AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
+}
+
+static MSHookFunction_t findHookFunction(NSString **foundInOut) {
+    void *fn = dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (fn) {
+        if (foundInOut) *foundInOut = @"RTLD_DEFAULT";
+        return (MSHookFunction_t)fn;
+    }
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, substr) != NULL) {
-            return YES;
+        if (!name) continue;
+        if (strstr(name, "ellekit") || strstr(name, "substrate") || strstr(name, "Substrate") || strstr(name, "substitute")) {
+            void *h = dlopen(name, RTLD_NOLOAD | RTLD_NOW);
+            if (h) {
+                fn = dlsym(h, "MSHookFunction");
+                if (fn) {
+                    if (foundInOut) *foundInOut = [NSString stringWithUTF8String:name];
+                    return (MSHookFunction_t)fn;
+                }
+            }
         }
     }
-    return NO;
+    if (foundInOut) *foundInOut = @"NOT_FOUND";
+    return NULL;
+}
+
+static NSString *collectAudioImages(void) {
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "Audio") || strstr(name, "MediaExperience") || strstr(name, "Voice")) {
+            NSString *base = [[NSString stringWithUTF8String:name] lastPathComponent];
+            if (base.length > 0 && ![list containsObject:base]) {
+                [list addObject:base];
+            }
+        }
+    }
+    return [list componentsJoinedByString:@", "];
 }
 
 %ctor {
     @autoreleasepool {
-        os_log_t logger = os_log_create("com.audioprobe.diag", "loader");
-
         NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"unknown";
-        NSString *osVer = [[NSProcessInfo processInfo] operatingSystemVersionString] ?: @"unknown";
         pid_t pid = getpid();
-        uid_t uid = getuid();
-        uid_t euid = geteuid();
-        NSString *tmpDir = NSTemporaryDirectory() ?: @"";
+        os_log_t logger = os_log_create("com.audioprobe.diag", "stage2");
 
-        BOOL hasAudioUnitRender = (dlsym(RTLD_DEFAULT, "AudioUnitRender") != NULL);
-        BOOL hasAudioToolbox = isImageLoaded("AudioToolbox");
-        BOOL hasCoreAudio = isImageLoaded("CoreAudio");
-        BOOL hasAVFAudio = isImageLoaded("AVFAudio");
-        BOOL hasMediaExperience = isImageLoaded("MediaExperience");
-        BOOL hasAudioDSP = isImageLoaded("AudioDSP");
+        NSString *hookSrc = @"none";
+        MSHookFunction_t hookFn = findHookFunction(&hookSrc);
 
-        BOOL wTmp = canWritePath("/tmp");
-        BOOL wVarTmp = canWritePath("/var/tmp");
-        BOOL wCaches = canWritePath("/var/mobile/Library/Caches");
-        BOOL wMedia = canWritePath("/var/mobile/Media");
-        BOOL wNSTmp = canWritePath(tmpDir.UTF8String);
-
-        NSMutableString *report = [NSMutableString string];
-        [report appendFormat:@"=== AudioMxdProbe v0.1.1 ===\n"];
-        [report appendFormat:@"Process: %@ (pid=%d, uid=%u, euid=%u)\n", procName, (int)pid, (unsigned int)uid, (unsigned int)euid];
-        [report appendFormat:@"OS: %@\n", osVer];
-        [report appendFormat:@"NSTmp: %@\n", tmpDir];
-        [report appendFormat:@"Frameworks: AT=%d CA=%d AVF=%d ME=%d DSP=%d\n",
-         hasAudioToolbox ? 1 : 0, hasCoreAudio ? 1 : 0, hasAVFAudio ? 1 : 0, hasMediaExperience ? 1 : 0, hasAudioDSP ? 1 : 0];
-        [report appendFormat:@"AudioUnitRender: %d\n", hasAudioUnitRender ? 1 : 0];
-        [report appendFormat:@"Access: /tmp(%@) /var/tmp(%@) Caches(%@) Media(%@) NSTmp(%@)\n",
-         probeAccess("/tmp"), probeAccess("/var/tmp"), probeAccess("/var/mobile/Library/Caches"),
-         probeAccess("/var/mobile/Media"), probeAccess(tmpDir.UTF8String)];
-
-        NSString *fileName = [NSString stringWithFormat:@"audiomxd_probe_%@.txt", procName];
-        NSArray<NSString *> *candidates = @[
-            [@"/tmp" stringByAppendingPathComponent:fileName],
-            [@"/var/tmp" stringByAppendingPathComponent:fileName],
-            [tmpDir stringByAppendingPathComponent:fileName],
-            [@"/var/mobile/Library/Caches" stringByAppendingPathComponent:fileName],
-            [@"/var/mobile/Media" stringByAppendingPathComponent:fileName],
-        ];
-
-        BOOL wroteFile = NO;
-        for (NSString *path in candidates) {
-            NSError *err = nil;
-            BOOL ok = [report writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:&err];
-            os_log(logger, "[AudioMxdProbe] write %{public}@ ok=%d err=%{public}@", path, ok ? 1 : 0, err.localizedDescription ?: @"none");
-            if (ok) {
-                wroteFile = YES;
-                break;
+        int hookedRender = 0, hookedConv = 0, hookedProp = 0;
+        if (hookFn) {
+            void *pRender = dlsym(RTLD_DEFAULT, "AudioUnitRender");
+            if (pRender) {
+                hookFn(pRender, (void *)hook_AudioUnitRender, (void **)&orig_AudioUnitRender);
+                hookedRender = (orig_AudioUnitRender != NULL) ? 1 : 0;
+            }
+            void *pConv = dlsym(RTLD_DEFAULT, "AudioConverterFillComplexBuffer");
+            if (pConv) {
+                hookFn(pConv, (void *)hook_AudioConverterFillComplexBuffer, (void **)&orig_AudioConverterFillComplexBuffer);
+                hookedConv = (orig_AudioConverterFillComplexBuffer != NULL) ? 1 : 0;
+            }
+            void *pProp = dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
+            if (pProp) {
+                hookFn(pProp, (void *)hook_AudioUnitSetProperty, (void **)&orig_AudioUnitSetProperty);
+                hookedProp = (orig_AudioUnitSetProperty != NULL) ? 1 : 0;
             }
         }
 
-        uint64_t state = 1ULL; // bit 0: loaded
-        if (hasAudioToolbox) state |= (1ULL << 1);
-        if (hasCoreAudio) state |= (1ULL << 2);
-        if (hasAVFAudio) state |= (1ULL << 3);
-        if (hasMediaExperience) state |= (1ULL << 4);
-        if (hasAudioDSP) state |= (1ULL << 5);
-        if (hasAudioUnitRender) state |= (1ULL << 6);
-        if (wTmp) state |= (1ULL << 7);
-        if (wVarTmp) state |= (1ULL << 8);
-        if (wCaches) state |= (1ULL << 9);
-        if (wMedia) state |= (1ULL << 10);
-        if (wNSTmp) state |= (1ULL << 11);
-        if (wroteFile) state |= (1ULL << 12);
-        state |= (((uint64_t)(uint32_t)pid) << 16);
+        NSString *audioImgs = collectAudioImages();
+        NSString *outPath = [NSString stringWithFormat:@"/tmp/audiomxd_stage2_%@.txt", procName];
 
-        const char *notifyKey = "com.audioprobe.state.other";
-        if ([procName isEqualToString:@"audiomxd"]) {
-            notifyKey = "com.audioprobe.state.audiomxd";
-        } else if ([procName isEqualToString:@"mediaserverd"]) {
-            notifyKey = "com.audioprobe.state.mediaserverd";
-        }
+        os_log(logger, "[AudioMxdProbe v0.2.0] proc=%{public}@ pid=%d hookSrc=%{public}@ hooks=%d/%d/%d",
+               procName, (int)pid, hookSrc, hookedRender, hookedConv, hookedProp);
 
-        int token = 0;
-        if (notify_register_check(notifyKey, &token) == NOTIFY_STATUS_OK) {
-            notify_set_state(token, state);
-            notify_post(notifyKey);
-            notify_cancel(token);
-        }
+        __block uint64_t lastSig = UINT64_MAX;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        gFlushTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+        dispatch_source_set_timer(gFlushTimer, DISPATCH_TIME_NOW, (uint64_t)(1.5 * NSEC_PER_SEC), (uint64_t)(0.3 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(gFlushTimer, ^{
+            @autoreleasepool {
+                uint64_t rTot = atomic_load_explicit(&gRenderTotal, memory_order_relaxed);
+                uint64_t r0 = atomic_load_explicit(&gRenderBus0, memory_order_relaxed);
+                uint64_t r1 = atomic_load_explicit(&gRenderBus1, memory_order_relaxed);
+                uint64_t rO = atomic_load_explicit(&gRenderBusOther, memory_order_relaxed);
+                uint64_t cTot = atomic_load_explicit(&gConvTotal, memory_order_relaxed);
+                uint64_t pTot = atomic_load_explicit(&gSetPropTotal, memory_order_relaxed);
+                uint64_t sig = rTot ^ (cTot << 1) ^ (pTot << 2) ^ (r1 << 3);
+                if (sig == lastSig) return;
+                lastSig = sig;
 
-        os_log(logger, "[AudioMxdProbe] Loaded in %{public}@ pid=%d state=0x%llx", procName, (int)pid, (unsigned long long)state);
+                NSMutableString *s = [NSMutableString string];
+                [s appendFormat:@"v0.2.0 | proc=%@ pid=%d\n", procName, (int)pid];
+                [s appendFormat:@"hookFn=%@ | hooked(Render/Conv/Prop)=%d/%d/%d\n", [hookSrc lastPathComponent], hookedRender, hookedConv, hookedProp];
+                [s appendFormat:@"Render=%llu (Bus0=%llu Bus1=%llu Other=%llu) lastF=%u ch=%u B=%u\n",
+                 rTot, r0, r1, rO,
+                 atomic_load_explicit(&gRenderLastFrames, memory_order_relaxed),
+                 atomic_load_explicit(&gRenderLastCh, memory_order_relaxed),
+                 atomic_load_explicit(&gRenderLastBytes, memory_order_relaxed)];
+                [s appendFormat:@"Conv=%llu lastPkt=%u B=%u\n",
+                 cTot,
+                 atomic_load_explicit(&gConvLastPackets, memory_order_relaxed),
+                 atomic_load_explicit(&gConvLastBytes, memory_order_relaxed)];
+                [s appendFormat:@"SetProp=%llu fmtIn=%llu fmtOut=%llu inCb=%llu renCb=%llu\n",
+                 pTot,
+                 atomic_load_explicit(&gSetFmtInCount, memory_order_relaxed),
+                 atomic_load_explicit(&gSetFmtOutCount, memory_order_relaxed),
+                 atomic_load_explicit(&gSetInputCbCount, memory_order_relaxed),
+                 atomic_load_explicit(&gSetRenderCbCount, memory_order_relaxed)];
+                [s appendFormat:@"InFmt: sr=%u ch=%u bits=%u id=0x%08x | OutFmt: sr=%u ch=%u\n",
+                 atomic_load_explicit(&gInSR, memory_order_relaxed),
+                 atomic_load_explicit(&gInCh, memory_order_relaxed),
+                 atomic_load_explicit(&gInBits, memory_order_relaxed),
+                 atomic_load_explicit(&gInFmt, memory_order_relaxed),
+                 atomic_load_explicit(&gOutSR, memory_order_relaxed),
+                 atomic_load_explicit(&gOutCh, memory_order_relaxed)];
+                [s appendFormat:@"AudioImgs: %@\n", audioImgs];
+
+                [s writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+        });
+        dispatch_resume(gFlushTimer);
     }
 }
