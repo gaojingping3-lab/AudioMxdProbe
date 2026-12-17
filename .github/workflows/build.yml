@@ -51,8 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.1.0 >/dev/null 2>&1; then
-            gh release upload v0.1.0 packages/*.deb --clobber
+          if gh release view v0.1.1 >/dev/null 2>&1; then
+            gh release upload v0.1.1 packages/*.deb --clobber
           else
-            gh release create v0.1.0 packages/*.deb --title "AudioMxdProbe v0.1.0 (RootHide)" --notes "Stage 1 read-only diagnostic loader probe for audiomxd/mediaserverd on iOS 17 RootHide"
+            gh release create v0.1.1 packages/*.deb --title "AudioMxdProbe v0.11 (RootHide)" --notes "Stage 1 read-only diagnostic loader probe for audiomxd/mediaserverd on iOS 17 RootHide"
           fi
