@@ -1,8 +1,8 @@
 Package: com.audioprobe.diag
 Name: AudioMxdProbe
-Version: 0.1.0
+Version: 0.1.1
 Architecture: iphoneos-arm64e
-Description: Read-only diagnostic loader probe for iOS 17 audiomxd/mediaserverd injection and sandbox path verification (RootHide).
+Description: Read-only diagnostic loader probe for iOS 17 audiomxd/mediaserverd with SpringBoard popup viewer (RootHide).
 Maintainer: AudioMxdProbe
 Author: AudioMxdProbe
 Section: Development
