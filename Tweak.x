@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <substrate.h>
 #import <dlfcn.h>
 #import <os/log.h>
 #import <string.h>
@@ -8,14 +9,17 @@
 #import <stdatomic.h>
 #import <mach-o/dyld.h>
 
-typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 typedef OSStatus (*AURender_t)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
 typedef OSStatus (*ACFill_t)(AudioConverterRef, AudioConverterComplexInputDataProc, void *, UInt32 *, AudioBufferList *, AudioStreamPacketDescription *);
 typedef OSStatus (*AUSetProp_t)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
+typedef OSStatus (*AUStart_t)(AudioUnit);
+typedef OSStatus (*AQNewIn_t)(const AudioStreamBasicDescription *, AudioQueueInputCallback, void *, CFRunLoopRef, CFStringRef, UInt32, AudioQueueRef *);
 
 static AURender_t orig_AudioUnitRender = NULL;
 static ACFill_t orig_AudioConverterFillComplexBuffer = NULL;
 static AUSetProp_t orig_AudioUnitSetProperty = NULL;
+static AUStart_t orig_AudioOutputUnitStart = NULL;
+static AQNewIn_t orig_AudioQueueNewInput = NULL;
 
 static _Atomic uint64_t gRenderTotal = 0;
 static _Atomic uint64_t gRenderBus0 = 0;
@@ -40,6 +44,9 @@ static _Atomic uint32_t gInBits = 0;
 static _Atomic uint32_t gInFmt = 0;
 static _Atomic uint32_t gOutSR = 0;
 static _Atomic uint32_t gOutCh = 0;
+
+static _Atomic uint64_t gAUStartTotal = 0;
+static _Atomic uint64_t gAQNewInTotal = 0;
 
 static dispatch_source_t gFlushTimer = nil;
 
@@ -111,45 +118,20 @@ static OSStatus hook_AudioUnitSetProperty(AudioUnit inUnit,
     return orig_AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
 }
 
-static MSHookFunction_t findHookFunction(NSString **foundInOut) {
-    void *fn = dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (fn) {
-        if (foundInOut) *foundInOut = @"RTLD_DEFAULT";
-        return (MSHookFunction_t)fn;
-    }
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        if (strstr(name, "ellekit") || strstr(name, "substrate") || strstr(name, "Substrate") || strstr(name, "substitute")) {
-            void *h = dlopen(name, RTLD_NOLOAD | RTLD_NOW);
-            if (h) {
-                fn = dlsym(h, "MSHookFunction");
-                if (fn) {
-                    if (foundInOut) *foundInOut = [NSString stringWithUTF8String:name];
-                    return (MSHookFunction_t)fn;
-                }
-            }
-        }
-    }
-    if (foundInOut) *foundInOut = @"NOT_FOUND";
-    return NULL;
+static OSStatus hook_AudioOutputUnitStart(AudioUnit ci) {
+    atomic_fetch_add_explicit(&gAUStartTotal, 1, memory_order_relaxed);
+    return orig_AudioOutputUnitStart(ci);
 }
 
-static NSString *collectAudioImages(void) {
-    NSMutableArray<NSString *> *list = [NSMutableArray array];
-    uint32_t count = _dyld_image_count();
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        if (strstr(name, "Audio") || strstr(name, "MediaExperience") || strstr(name, "Voice")) {
-            NSString *base = [[NSString stringWithUTF8String:name] lastPathComponent];
-            if (base.length > 0 && ![list containsObject:base]) {
-                [list addObject:base];
-            }
-        }
-    }
-    return [list componentsJoinedByString:@", "];
+static OSStatus hook_AudioQueueNewInput(const AudioStreamBasicDescription *inFormat,
+                                        AudioQueueInputCallback inCallbackProc,
+                                        void *inUserData,
+                                        CFRunLoopRef inCallbackRunLoop,
+                                        CFStringRef inCallbackRunLoopMode,
+                                        UInt32 inFlags,
+                                        AudioQueueRef *outAQ) {
+    atomic_fetch_add_explicit(&gAQNewInTotal, 1, memory_order_relaxed);
+    return orig_AudioQueueNewInput(inFormat, inCallbackProc, inUserData, inCallbackRunLoop, inCallbackRunLoopMode, inFlags, outAQ);
 }
 
 %ctor {
@@ -158,33 +140,37 @@ static NSString *collectAudioImages(void) {
         pid_t pid = getpid();
         os_log_t logger = os_log_create("com.audioprobe.diag", "stage2");
 
-        NSString *hookSrc = @"none";
-        MSHookFunction_t hookFn = findHookFunction(&hookSrc);
+        int hRender = 0, hConv = 0, hProp = 0, hStart = 0, hAQ = 0;
 
-        int hookedRender = 0, hookedConv = 0, hookedProp = 0;
-        if (hookFn) {
-            void *pRender = dlsym(RTLD_DEFAULT, "AudioUnitRender");
-            if (pRender) {
-                hookFn(pRender, (void *)hook_AudioUnitRender, (void **)&orig_AudioUnitRender);
-                hookedRender = (orig_AudioUnitRender != NULL) ? 1 : 0;
-            }
-            void *pConv = dlsym(RTLD_DEFAULT, "AudioConverterFillComplexBuffer");
-            if (pConv) {
-                hookFn(pConv, (void *)hook_AudioConverterFillComplexBuffer, (void **)&orig_AudioConverterFillComplexBuffer);
-                hookedConv = (orig_AudioConverterFillComplexBuffer != NULL) ? 1 : 0;
-            }
-            void *pProp = dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
-            if (pProp) {
-                hookFn(pProp, (void *)hook_AudioUnitSetProperty, (void **)&orig_AudioUnitSetProperty);
-                hookedProp = (orig_AudioUnitSetProperty != NULL) ? 1 : 0;
-            }
+        void *pRender = dlsym(RTLD_DEFAULT, "AudioUnitRender");
+        if (pRender) {
+            MSHookFunction(pRender, (void *)hook_AudioUnitRender, (void **)&orig_AudioUnitRender);
+            hRender = (orig_AudioUnitRender != NULL) ? 1 : 0;
+        }
+        void *pConv = dlsym(RTLD_DEFAULT, "AudioConverterFillComplexBuffer");
+        if (pConv) {
+            MSHookFunction(pConv, (void *)hook_AudioConverterFillComplexBuffer, (void **)&orig_AudioConverterFillComplexBuffer);
+            hConv = (orig_AudioConverterFillComplexBuffer != NULL) ? 1 : 0;
+        }
+        void *pProp = dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
+        if (pProp) {
+            MSHookFunction(pProp, (void *)hook_AudioUnitSetProperty, (void **)&orig_AudioUnitSetProperty);
+            hProp = (orig_AudioUnitSetProperty != NULL) ? 1 : 0;
+        }
+        void *pStart = dlsym(RTLD_DEFAULT, "AudioOutputUnitStart");
+        if (pStart) {
+            MSHookFunction(pStart, (void *)hook_AudioOutputUnitStart, (void **)&orig_AudioOutputUnitStart);
+            hStart = (orig_AudioOutputUnitStart != NULL) ? 1 : 0;
+        }
+        void *pAQ = dlsym(RTLD_DEFAULT, "AudioQueueNewInput");
+        if (pAQ) {
+            MSHookFunction(pAQ, (void *)hook_AudioQueueNewInput, (void **)&orig_AudioQueueNewInput);
+            hAQ = (orig_AudioQueueNewInput != NULL) ? 1 : 0;
         }
 
-        NSString *audioImgs = collectAudioImages();
         NSString *outPath = [NSString stringWithFormat:@"/tmp/audiomxd_stage2_%@.txt", procName];
-
-        os_log(logger, "[AudioMxdProbe v0.2.0] proc=%{public}@ pid=%d hookSrc=%{public}@ hooks=%d/%d/%d",
-               procName, (int)pid, hookSrc, hookedRender, hookedConv, hookedProp);
+        os_log(logger, "[AudioMxdProbe v0.2.1] proc=%{public}@ pid=%d hooks=%d/%d/%d/%d/%d",
+               procName, (int)pid, hRender, hConv, hProp, hStart, hAQ);
 
         __block uint64_t lastSig = UINT64_MAX;
         dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
@@ -198,36 +184,38 @@ static NSString *collectAudioImages(void) {
                 uint64_t rO = atomic_load_explicit(&gRenderBusOther, memory_order_relaxed);
                 uint64_t cTot = atomic_load_explicit(&gConvTotal, memory_order_relaxed);
                 uint64_t pTot = atomic_load_explicit(&gSetPropTotal, memory_order_relaxed);
-                uint64_t sig = rTot ^ (cTot << 1) ^ (pTot << 2) ^ (r1 << 3);
+                uint64_t sTot = atomic_load_explicit(&gAUStartTotal, memory_order_relaxed);
+                uint64_t aqTot = atomic_load_explicit(&gAQNewInTotal, memory_order_relaxed);
+                uint64_t sig = rTot ^ (cTot << 1) ^ (pTot << 2) ^ (r1 << 3) ^ (sTot << 4) ^ (aqTot << 5);
                 if (sig == lastSig) return;
                 lastSig = sig;
 
                 NSMutableString *s = [NSMutableString string];
-                [s appendFormat:@"v0.2.0 | proc=%@ pid=%d\n", procName, (int)pid];
-                [s appendFormat:@"hookFn=%@ | hooked(Render/Conv/Prop)=%d/%d/%d\n", [hookSrc lastPathComponent], hookedRender, hookedConv, hookedProp];
-                [s appendFormat:@"Render=%llu (Bus0=%llu Bus1=%llu Other=%llu) lastF=%u ch=%u B=%u\n",
+                [s appendFormat:@"v0.2.1 | proc=%@ pid=%d\n", procName, (int)pid];
+                [s appendFormat:@"hooks(R/C/P/Start/AQ)=%d/%d/%d/%d/%d\n", hRender, hConv, hProp, hStart, hAQ];
+                [s appendFormat:@"Render=%llu (Bus0=%llu Bus1=%llu Other=%llu) F=%u ch=%u B=%u\n",
                  rTot, r0, r1, rO,
                  atomic_load_explicit(&gRenderLastFrames, memory_order_relaxed),
                  atomic_load_explicit(&gRenderLastCh, memory_order_relaxed),
                  atomic_load_explicit(&gRenderLastBytes, memory_order_relaxed)];
-                [s appendFormat:@"Conv=%llu lastPkt=%u B=%u\n",
+                [s appendFormat:@"Conv=%llu Pkt=%u B=%u | AUStart=%llu AQIn=%llu\n",
                  cTot,
                  atomic_load_explicit(&gConvLastPackets, memory_order_relaxed),
-                 atomic_load_explicit(&gConvLastBytes, memory_order_relaxed)];
+                 atomic_load_explicit(&gConvLastBytes, memory_order_relaxed),
+                 sTot, aqTot];
                 [s appendFormat:@"SetProp=%llu fmtIn=%llu fmtOut=%llu inCb=%llu renCb=%llu\n",
                  pTot,
                  atomic_load_explicit(&gSetFmtInCount, memory_order_relaxed),
                  atomic_load_explicit(&gSetFmtOutCount, memory_order_relaxed),
                  atomic_load_explicit(&gSetInputCbCount, memory_order_relaxed),
                  atomic_load_explicit(&gSetRenderCbCount, memory_order_relaxed)];
-                [s appendFormat:@"InFmt: sr=%u ch=%u bits=%u id=0x%08x | OutFmt: sr=%u ch=%u\n",
+                [s appendFormat:@"InFmt: sr=%u ch=%u bits=%u id=0x%08x | Out: sr=%u ch=%u\n",
                  atomic_load_explicit(&gInSR, memory_order_relaxed),
                  atomic_load_explicit(&gInCh, memory_order_relaxed),
                  atomic_load_explicit(&gInBits, memory_order_relaxed),
                  atomic_load_explicit(&gInFmt, memory_order_relaxed),
                  atomic_load_explicit(&gOutSR, memory_order_relaxed),
                  atomic_load_explicit(&gOutCh, memory_order_relaxed)];
-                [s appendFormat:@"AudioImgs: %@\n", audioImgs];
 
                 [s writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             }
