@@ -1,6 +1,6 @@
 Package: com.audioprobe.diag
 Name: AudioMxdProbe
-Version: 0.2.0
+Version: 0.2.1
 Architecture: iphoneos-arm64e
 Description: Read-only Stage 2 audio pipeline counter probe for iOS 17 mediaserverd/audiomxd with floating SpringBoard monitor (RootHide).
 Maintainer: AudioMxdProbe
